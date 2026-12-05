@@ -7,7 +7,7 @@ use sard_core::config::{self, TrustStore};
 use sard_core::crypto::{fingerprint, generate_pairing_code, normalize_pairing_code};
 use sard_core::input::PressedSet;
 use sard_core::media::{
-    AUDIO_PACKET_FRAMES, AUDIO_RATE, CursorMode, InputEvent, InputSink, SourceOptions, VideoSource,
+    AUDIO_PACKET_FRAMES, AUDIO_RATE, CaptureBackend, CursorMode, InputEvent, InputSink, SourceOptions, VideoSource,
 };
 use sard_core::net::{Connection, Event, Host, HostOptions};
 use sard_core::proto::{AudioPacket, ClientHello, Codec, Control, Platform, StreamConfig, client_flags};
@@ -24,8 +24,22 @@ use std::time::{Duration, Instant};
 /// StreamConfig flag: cursor is sent as metadata (client draws it).
 pub const STREAM_CURSOR_METADATA: u32 = 1;
 
+/// `--capture auto|portal|x11` (`--no-portal` = x11). Unset: `SARD_CAPTURE`,
+/// then automatic (resolved by the platform layer).
+pub fn capture_backend(args: &Args) -> Result<CaptureBackend> {
+    if args.flag("no-portal") {
+        return Ok(CaptureBackend::X11);
+    }
+    match args.value("capture") {
+        Some(v) => Ok(CaptureBackend::parse(v).ok_or_else(|| format!("unknown --capture {v} (auto, portal or x11)"))?),
+        None => Ok(CaptureBackend::Auto),
+    }
+}
+
 /// `sard host`: run the host service in the foreground.
 pub fn run(args: &Args) -> Result<()> {
+    // Reject a mistyped --capture before listening, not when a client connects.
+    capture_backend(args)?;
     if args.flag("reselect") {
         // Forget the saved screen-share approval so the picker is shown again.
         let _ = std::fs::remove_file(config::config_dir().join("portal_restore_token"));
@@ -480,6 +494,7 @@ fn negotiate(hello: &ClientHello, args: &Args) -> Result<SourceOptions> {
         test_pattern: args.flag("test-pattern"),
         preset: args.parse_value("preset")?.unwrap_or(1),
         test_size,
+        capture: capture_backend(args)?,
     })
 }
 

@@ -1,8 +1,10 @@
-//! Screen capture via xdg-desktop-portal + PipeWire, GPU colour conversion
+//! Screen capture via xdg-desktop-portal + PipeWire (or, on X11 sessions
+//! without a usable portal, MIT-SHM: see `x11.rs`), GPU colour conversion
 //! and NVENC encode.
 //!
 //! ```text
-//! PipeWire buffer (SHM / DMA-BUF) ─▶ GL texture ─▶ CSC shader (BT.709, scale)
+//! PipeWire buffer (SHM / DMA-BUF) ─┐
+//! X11 MIT-SHM image (CPU copy) ────┴▶ GL texture ─▶ CSC shader (BT.709, scale)
 //!   ─▶ R8 NV12 texture ─▶ CUDA (GL interop, GPU copy) ─▶ NVENC input ─▶ bitstream
 //! ```
 
@@ -10,14 +12,16 @@ use crate::gl::egl::{EGLImage, EglContext, Target, fourcc};
 use crate::gl::{self, FULLSCREEN_VS, Gl};
 use crate::nv::cuda::{CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY, CUgraphicsResource, Cuda, Mem};
 use crate::nv::nvenc::{EncoderParams, NvEncoder};
-use crate::portal::{self, PortalInput, Session};
+use crate::portal::{self, PortalInput, Refusal, Session, StartError, StreamInfo};
 use crate::pw::{self, Capture, FrameData, VideoFormat};
 use crate::resolution::{self, Desktop};
+use crate::x11;
 use sard_core::clock;
 use sard_core::config;
 use sard_core::input::wire_button_to_evdev;
 use sard_core::media::{
-    self, CursorMode, CursorShape, CursorUpdate, EncodedFrame, InputEvent, InputSink, SourceOptions, VideoSource,
+    self, CaptureBackend, CursorMode, CursorShape, CursorUpdate, EncodedFrame, InputEvent, InputSink, SourceOptions,
+    VideoSource,
 };
 use sard_core::proto::Codec;
 use sard_core::{debug, info, warn};
@@ -77,15 +81,23 @@ struct Csc {
     dst_res: CUgraphicsResource,
 }
 
-pub struct PortalSource {
+/// Where frames come from.
+enum Grab {
+    /// xdg-desktop-portal ScreenCast over PipeWire.
     // Field order = drop order: stream before session.
-    capture: Capture,
-    session: Session,
+    Portal { capture: Capture, session: Session, modifiers: Vec<u64> },
+    /// Direct X11 (MIT-SHM of the root window).
+    X11(x11::Grabber),
+}
+
+pub struct ScreenSource {
+    grab: Grab,
+    /// The monitors that can be shown (portal streams or X11 outputs).
+    streams: Vec<StreamInfo>,
     /// Stream (monitor) being captured; shared with the input injector.
-    active: Arc<std::sync::Mutex<portal::StreamInfo>>,
+    active: Arc<std::sync::Mutex<StreamInfo>>,
     current: usize,
     names: Vec<String>,
-    modifiers: Vec<u64>,
     opts: SourceOptions,
     bitrate_kbps: u32,
     egl: EglContext,
@@ -107,7 +119,7 @@ pub struct PortalSource {
 /// A monitor switched to a smaller mode for a phone, and what to put back.
 struct Fitted {
     desktop: Desktop,
-    /// Index into `session.streams`.
+    /// Index into `streams`.
     stream: usize,
     /// Connector ("DP-1").
     output: String,
@@ -116,14 +128,113 @@ struct Fitted {
 
 // SAFETY: the source is created on the host thread and then used (and the GL
 // context made current) only by the video thread.
-unsafe impl Send for PortalSource {}
+unsafe impl Send for ScreenSource {}
 
 fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let s = (max_w as f64 / w as f64).min(max_h as f64 / h as f64).min(1.0);
     (((w as f64 * s) as u32) & !1, ((h as f64 * s) as u32) & !1)
 }
 
+/// The capture backend asked for: `--capture`, else `SARD_CAPTURE`, else auto.
+fn requested_backend(opts: &SourceOptions) -> CaptureBackend {
+    match opts.capture {
+        CaptureBackend::Auto => CaptureBackend::from_env().unwrap_or(CaptureBackend::Auto),
+        b => b,
+    }
+}
+
 pub fn open(opts: &SourceOptions) -> media::Result<(Box<dyn VideoSource>, Box<dyn InputSink>)> {
+    match requested_backend(opts) {
+        CaptureBackend::X11 => {
+            info!("capture backend: direct X11 (requested)");
+            open_x11(opts)
+        }
+        CaptureBackend::Portal => {
+            info!("capture backend: xdg-desktop-portal (requested)");
+            let session = start_portal(opts).map_err(|e| media::err(unanswered_hint(e)))?;
+            open_portal(opts, session)
+        }
+        CaptureBackend::Auto if !x11::is_x11_session() => {
+            let session = start_portal(opts).map_err(|e| media::err(unanswered_hint(e)))?;
+            info!("capture backend: xdg-desktop-portal");
+            open_portal(opts, session)
+        }
+        CaptureBackend::Auto => {
+            // X11: the portal stays first choice (it may be what the user
+            // approved), but X11 can be captured directly when it can't serve.
+            let session = match start_portal(opts) {
+                Ok(s) => s,
+                Err(e) if e.kind == Refusal::Unavailable => {
+                    warn!("screen-share portal unavailable ({e}); capturing the X11 display directly");
+                    info!("capture backend: direct X11 (portal fallback)");
+                    return open_x11(opts);
+                }
+                Err(e) => return Err(media::err(unanswered_hint(e))),
+            };
+            info!("capture backend: xdg-desktop-portal");
+            open_portal(opts, session).or_else(|e| {
+                warn!("portal capture failed ({e}); capturing the X11 display directly");
+                info!("capture backend: direct X11 (portal fallback)");
+                open_x11(opts)
+            })
+        }
+    }
+}
+
+/// Which capture backend a host would use here and why, for `sard info`.
+pub fn backend_summary() -> Vec<String> {
+    let requested = CaptureBackend::from_env();
+    let x11_session = x11::is_x11_session();
+    let mut lines = Vec::new();
+    let portal = portal::probe();
+    let portal_ok = matches!(&portal, Ok((_, _, Ok(()))));
+    let portal_line = match &portal {
+        Ok((0, _, _)) => "not available".to_string(),
+        Ok((sc, rd, usable)) => {
+            let rd = if *rd > 0 { format!("RemoteDesktop v{rd}") } else { "no RemoteDesktop".into() };
+            match usable {
+                Ok(()) => format!("ScreenCast v{sc}, {rd}"),
+                Err(e) => format!("ScreenCast v{sc}, {rd}; refuses sessions: {e}"),
+            }
+        }
+        Err(e) => format!("not reachable ({e})"),
+    };
+    let x11_line = (x11_session || requested == Some(CaptureBackend::X11)).then(|| match x11::probe() {
+        Ok(s) => s,
+        Err(e) => format!("unusable: {e}"),
+    });
+    let chosen = match requested {
+        Some(CaptureBackend::X11) => "direct X11 (SARD_CAPTURE=x11)",
+        Some(CaptureBackend::Portal) => "xdg-desktop-portal (SARD_CAPTURE=portal)",
+        _ if !x11_session => "xdg-desktop-portal",
+        _ if portal_ok => "xdg-desktop-portal; direct X11 if it refuses (--capture x11 skips the share dialog)",
+        _ => "direct X11 (the portal can't share this X11 session)",
+    };
+    lines.push(format!("capture: {chosen}"));
+    lines.push(format!("portal:  {portal_line}"));
+    if let Some(x) = x11_line {
+        lines.push(format!("x11:     {x}"));
+    }
+    lines
+}
+
+/// Add what to do when nobody can answer the portal's dialog.
+fn unanswered_hint(e: StartError) -> String {
+    if e.kind != Refusal::Unanswered {
+        return e.msg;
+    }
+    if x11::is_x11_session() {
+        format!(
+            "{}. On an unattended X11 host, run `sard host --capture x11` (or set SARD_CAPTURE=x11) to capture without the portal; or approve the dialog once and Sard remembers it",
+            e.msg
+        )
+    } else {
+        format!("{}. Approve the dialog once on the host; Sard remembers the approval", e.msg)
+    }
+}
+
+/// Start a portal session, reusing the saved approval if there is one.
+fn start_portal(opts: &SourceOptions) -> std::result::Result<Session, StartError> {
     let dir = config::config_dir();
     let token =
         std::fs::read_to_string(dir.join(TOKEN_FILE)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -133,12 +244,12 @@ pub fn open(opts: &SourceOptions) -> media::Result<(Box<dyn VideoSource>, Box<dy
     };
     let session = match Session::start(cursor, token.as_deref(), true) {
         Ok(s) => s,
-        Err(e) if token.is_some() => {
+        Err(e) if token.is_some() && e.kind != Refusal::Cancelled => {
             warn!("portal session with saved token failed ({e}); asking again");
             let _ = std::fs::remove_file(dir.join(TOKEN_FILE));
             Session::start(cursor, None, true)?
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(e),
     };
     if let Some(t) = &session.restore_token {
         let _ = std::fs::create_dir_all(&dir);
@@ -146,17 +257,37 @@ pub fn open(opts: &SourceOptions) -> media::Result<(Box<dyn VideoSource>, Box<dy
             warn!("could not save portal restore token: {e}");
         }
     }
+    Ok(session)
+}
+
+fn open_portal(opts: &SourceOptions, session: Session) -> media::Result<(Box<dyn VideoSource>, Box<dyn InputSink>)> {
+    let streams = session.streams.clone();
     // Initial monitor: the client's choice (1-based index), else the first.
-    let current = (opts.display as usize).saturating_sub(1).min(session.streams.len() - 1);
-    let active = Arc::new(std::sync::Mutex::new(session.streams[current].clone()));
+    let current = (opts.display as usize).saturating_sub(1).min(streams.len() - 1);
+    let active = Arc::new(std::sync::Mutex::new(streams[current].clone()));
     let input: Box<dyn InputSink> = if session.remote_input {
         Box::new(PortalSink { input: session.input(Arc::clone(&active)) })
+    } else if x11::is_x11_session() {
+        // Portals that share the screen but can't inject input (no
+        // RemoteDesktop backend): on X11, XTest can. Stream positions are
+        // root-window coordinates there.
+        match x11::Input::open(Arc::clone(&active)) {
+            Ok(i) => {
+                info!("portal gave no remote input; using XTest");
+                Box::new(X11Sink { input: i })
+            }
+            Err(e) => {
+                warn!("no remote input from the portal or X11 ({e}); the client will be view-only");
+                Box::new(NullSink)
+            }
+        }
     } else {
+        warn!("portal did not grant remote input; the client will be view-only");
         Box::new(NullSink)
     };
-    let names = monitor_names(&session.streams);
-    if session.streams.len() > 1 {
-        info!("portal granted {} displays: {}", session.streams.len(), names.join(", "));
+    let names = monitor_names(&streams);
+    if streams.len() > 1 {
+        info!("portal granted {} displays: {}", streams.len(), names.join(", "));
     }
     let egl = EglContext::new(Target::Headless, 0, 0)?;
     let modifiers = if std::env::var_os("SARD_NO_DMABUF").is_some() {
@@ -167,7 +298,7 @@ pub fn open(opts: &SourceOptions) -> media::Result<(Box<dyn VideoSource>, Box<dy
         a.into_iter().filter(|m| b.contains(m)).collect::<Vec<_>>()
     };
     debug!("offering {} DMA-BUF modifiers", modifiers.len());
-    let (capture, format) = connect_stream(&session, current, opts.fps, &modifiers)?;
+    let (capture, format) = connect_stream(&session, streams[current].node_id, opts.fps, &modifiers)?;
     info!(
         "pipewire {}: {}x{} format {} ({})",
         pw::library_version().unwrap_or_default(),
@@ -176,33 +307,35 @@ pub fn open(opts: &SourceOptions) -> media::Result<(Box<dyn VideoSource>, Box<dy
         format.format,
         if format.modifier.is_some() { "dma-buf" } else { "shared memory" }
     );
-    let stream_size = (format.width, format.height);
-    let out_size = fit(format.width, format.height, opts.max_width, opts.max_height);
-    let cuda = Cuda::new()?;
-    let enc = make_encoder(&cuda, opts, out_size, opts.bitrate_kbps)?;
-    let src = PortalSource {
-        capture,
-        session,
-        active,
-        current,
-        names,
-        modifiers,
-        opts: opts.clone(),
-        bitrate_kbps: opts.bitrate_kbps.max(1000),
-        egl,
-        cuda,
-        csc: None,
-        enc,
-        codec: opts.codec,
-        stream_size,
-        out_size,
-        last_input: None,
-        force_key: true,
-        gl_current: false,
-        frames: 0,
-        timing: Timing::default(),
-        fitted: None,
+    let grab = Grab::Portal { capture, session, modifiers };
+    let src = ScreenSource::new(opts, grab, streams, names, current, active, egl, (format.width, format.height))?;
+    Ok((Box::new(src), input))
+}
+
+fn open_x11(opts: &SourceOptions) -> media::Result<(Box<dyn VideoSource>, Box<dyn InputSink>)> {
+    let (mut g, outputs) = x11::Grabber::new(opts.cursor, opts.fps).map_err(media::err)?;
+    let current = x11::initial_output(&outputs, opts.display);
+    let streams: Vec<StreamInfo> = outputs.iter().enumerate().map(|(i, o)| o.stream(i as u32 + 1)).collect();
+    let names: Vec<String> = outputs.iter().map(|o| o.name.clone()).collect();
+    let s = &streams[current];
+    g.set_rect(s.position.0, s.position.1, s.size.0 as u32, s.size.1 as u32).map_err(media::err)?;
+    let list: Vec<String> =
+        outputs.iter().map(|o| format!("{} {}x{}+{}+{}", o.name, o.width, o.height, o.x, o.y)).collect();
+    info!("x11 {}: {} display(s): {}; capturing {}", g.display_name(), outputs.len(), list.join(", "), names[current]);
+    for group in x11::mirror_groups(&outputs) {
+        info!("x11: {} mirror the same area", group.join(" and "));
+    }
+    let active = Arc::new(std::sync::Mutex::new(streams[current].clone()));
+    let input: Box<dyn InputSink> = match x11::Input::open(Arc::clone(&active)) {
+        Ok(i) => Box::new(X11Sink { input: i }),
+        Err(e) => {
+            warn!("{e}; the client will be view-only");
+            Box::new(NullSink)
+        }
     };
+    let egl = EglContext::new(Target::Headless, 0, 0)?;
+    let size = g.size();
+    let src = ScreenSource::new(opts, Grab::X11(g), streams, names, current, active, egl, size)?;
     Ok((Box::new(src), input))
 }
 
@@ -222,15 +355,15 @@ fn make_encoder(cuda: &Arc<Cuda>, opts: &SourceOptions, size: (u32, u32), kbps: 
     )?)
 }
 
-/// Connect a PipeWire stream to monitor `idx` of the portal session.
+/// Connect a PipeWire stream to portal stream `node_id`.
 fn connect_stream(
     session: &Session,
-    idx: usize,
+    node_id: u32,
     fps: u32,
     modifiers: &[u64],
 ) -> media::Result<(Capture, crate::pw::VideoFormat)> {
     let fd = session.open_pipewire_remote()?;
-    let capture = Capture::connect(fd, session.streams[idx].node_id, fps, modifiers.to_vec())?;
+    let capture = Capture::connect(fd, node_id, fps, modifiers.to_vec())?;
     let format = capture.wait_format(Duration::from_secs(10))?;
     Ok((capture, format))
 }
@@ -287,20 +420,115 @@ fn monitor_names(streams: &[portal::StreamInfo]) -> Vec<String> {
         .collect()
 }
 
-impl PortalSource {
+impl ScreenSource {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        opts: &SourceOptions,
+        grab: Grab,
+        streams: Vec<StreamInfo>,
+        names: Vec<String>,
+        current: usize,
+        active: Arc<std::sync::Mutex<StreamInfo>>,
+        egl: EglContext,
+        stream_size: (u32, u32),
+    ) -> media::Result<Self> {
+        let out_size = fit(stream_size.0, stream_size.1, opts.max_width, opts.max_height);
+        let cuda = Cuda::new()?;
+        let enc = make_encoder(&cuda, opts, out_size, opts.bitrate_kbps)?;
+        Ok(ScreenSource {
+            grab,
+            streams,
+            active,
+            current,
+            names,
+            opts: opts.clone(),
+            bitrate_kbps: opts.bitrate_kbps.max(1000),
+            egl,
+            cuda,
+            csc: None,
+            enc,
+            codec: opts.codec,
+            stream_size,
+            out_size,
+            last_input: None,
+            force_key: true,
+            gl_current: false,
+            frames: 0,
+            timing: Timing::default(),
+            fitted: None,
+        })
+    }
+
+    fn is_x11(&self) -> bool {
+        matches!(self.grab, Grab::X11(_))
+    }
+
+    /// The resolution-changing mechanism for the monitors we capture.
+    fn desktop(&self) -> media::Result<Desktop> {
+        // Outputs came from RandR, so xrandr is the matching tool (GNOME
+        // Flashback's DisplayConfig is the thing that can't handle clones).
+        if self.is_x11() { Ok(Desktop::X11) } else { Ok(resolution::desktop()?) }
+    }
+
     /// (Re)connect the stream of monitor `idx` (also after its mode changed)
     /// and resize the encoder to match. If the stream can't be connected, the
     /// old one keeps running.
-    fn connect(&mut self, idx: usize) -> media::Result<VideoFormat> {
-        let (capture, format) = connect_stream(&self.session, idx, self.opts.fps, &self.modifiers)?;
-        self.capture = capture;
+    fn connect(&mut self, idx: usize) -> media::Result<(u32, u32)> {
+        let (size, idx) = match &mut self.grab {
+            Grab::Portal { capture, session, modifiers } => {
+                let (c, format) = connect_stream(session, self.streams[idx].node_id, self.opts.fps, modifiers)?;
+                *capture = c;
+                ((format.width, format.height), idx)
+            }
+            Grab::X11(g) => {
+                // Re-read the layout: a mode change can move or resize outputs.
+                let want = self.streams[idx].output.clone();
+                let outputs = g.outputs();
+                let streams: Vec<StreamInfo> =
+                    outputs.iter().enumerate().map(|(i, o)| o.stream(i as u32 + 1)).collect();
+                let idx = streams.iter().position(|s| s.output == want).unwrap_or(idx.min(streams.len() - 1));
+                let s = &streams[idx];
+                g.set_rect(s.position.0, s.position.1, s.size.0 as u32, s.size.1 as u32).map_err(media::err)?;
+                self.names = outputs.iter().map(|o| o.name.clone()).collect();
+                self.streams = streams;
+                (g.size(), idx)
+            }
+        };
         self.drop_dma_cache();
-        self.stream_size = (format.width, format.height);
-        self.resize_output(fit(format.width, format.height, self.opts.max_width, self.opts.max_height))?;
+        self.stream_size = size;
+        self.resize_output(fit(size.0, size.1, self.opts.max_width, self.opts.max_height))?;
         self.current = idx;
-        *self.active.lock().unwrap() = self.session.streams[idx].clone();
+        *self.active.lock().unwrap() = self.streams[idx].clone();
         self.force_key = true;
-        Ok(format)
+        Ok(size)
+    }
+
+    /// X11: outputs were added, removed, moved or changed mode. Keep showing
+    /// the same output if it is still there.
+    fn refresh_x11_layout(&mut self) -> media::Result<()> {
+        let Grab::X11(g) = &mut self.grab else { return Ok(()) };
+        let outputs = g.outputs();
+        let streams: Vec<StreamInfo> = outputs.iter().enumerate().map(|(i, o)| o.stream(i as u32 + 1)).collect();
+        if streams == self.streams {
+            return Ok(());
+        }
+        let want = &self.streams[self.current].output;
+        let idx = match streams.iter().position(|s| &s.output == want) {
+            Some(i) => i,
+            None => {
+                let i = x11::initial_output(&outputs, 0);
+                info!("x11: {} is gone; showing {}", self.names[self.current], outputs[i].name);
+                i
+            }
+        };
+        let list: Vec<String> =
+            outputs.iter().map(|o| format!("{} {}x{}+{}+{}", o.name, o.width, o.height, o.x, o.y)).collect();
+        info!("x11: display layout changed: {}", list.join(", "));
+        self.streams = streams;
+        self.names = outputs.iter().map(|o| o.name.clone()).collect();
+        let (w, h) = self.connect(idx)?;
+        info!("x11: capturing {} at {w}x{h} → {}x{}", self.names[self.current], self.out_size.0, self.out_size.1);
+        Ok(())
     }
 
     /// New encoder (and CSC target) for a new output size.
@@ -320,9 +548,12 @@ impl PortalSource {
     /// The streamed monitor and its modes, as the desktop reports them.
     fn fit_monitor(&self, desk: Desktop) -> media::Result<resolution::Monitor> {
         let mons = resolution::monitors(desk)?;
-        let mon = match &self.fitted {
-            Some(f) => mons.iter().find(|m| m.name == f.output),
-            None => resolution::find(&mons, self.session.streams[self.current].position),
+        let stream = &self.streams[self.current];
+        let mon = match (&self.fitted, &stream.output) {
+            (Some(f), _) => mons.iter().find(|m| m.name == f.output),
+            // Mirrored outputs share a position: go by name when we know it.
+            (None, Some(name)) => mons.iter().find(|m| &m.name == name),
+            (None, None) => resolution::find(&mons, stream.position),
         };
         mon.cloned().ok_or_else(|| media::err("couldn't tell which monitor is being shared"))
     }
@@ -330,19 +561,12 @@ impl PortalSource {
     /// Mode `m` is now on the streamed monitor: the stream's logical size
     /// (input mapping) follows, and capture restarts at the new size.
     fn mode_changed(&mut self, stream: usize, m: &resolution::Mode, reconnect: bool) -> media::Result<()> {
-        self.session.streams[stream].size = m.layout;
+        self.streams[stream].size = m.layout;
         if stream == self.current {
-            *self.active.lock().unwrap() = self.session.streams[stream].clone();
+            *self.active.lock().unwrap() = self.streams[stream].clone();
             if reconnect {
                 let f = self.connect(stream)?;
-                info!(
-                    "{}: capturing at {}x{} → {}x{}",
-                    m.mode.describe(),
-                    f.width,
-                    f.height,
-                    self.out_size.0,
-                    self.out_size.1
-                );
+                info!("{}: capturing at {}x{} → {}x{}", m.mode.describe(), f.0, f.1, self.out_size.0, self.out_size.1);
             }
         }
         Ok(())
@@ -576,11 +800,17 @@ impl PortalSource {
     }
 }
 
-impl VideoSource for PortalSource {
-    fn next_frame(&mut self, timeout: Duration) -> media::Result<Option<EncodedFrame>> {
-        self.ensure_gl()?;
-        let Some(frame) = self.capture.next_frame(timeout) else {
-            if let Some(e) = self.capture.error() {
+impl ScreenSource {
+    fn portal_capture(&self) -> &Capture {
+        match &self.grab {
+            Grab::Portal { capture, .. } => capture,
+            Grab::X11(_) => unreachable!("portal capture on the X11 backend"),
+        }
+    }
+
+    fn next_frame_portal(&mut self, timeout: Duration) -> media::Result<Option<EncodedFrame>> {
+        let Some(frame) = self.portal_capture().next_frame(timeout) else {
+            if let Some(e) = self.portal_capture().error() {
                 return Err(media::err(format!("screen capture stopped: {e}")));
             }
             // Static screen: honour keyframe requests by re-encoding the last image.
@@ -604,7 +834,7 @@ impl VideoSource for PortalSource {
             if out != self.out_size {
                 info!("screen is now {w}x{h}; encoding {}x{}", out.0, out.1);
                 if let Err(e) = self.resize_output(out).and_then(|_| self.ensure_gl()) {
-                    self.capture.release(frame);
+                    self.portal_capture().release(frame);
                     return Err(e);
                 }
             }
@@ -614,7 +844,7 @@ impl VideoSource for PortalSource {
             FrameData::Mem { ptr, stride, len } => {
                 let r = self.upload(ptr, stride, len, frame.format);
                 // glTexSubImage2D has copied the pixels; give the buffer back now.
-                self.capture.release(frame);
+                self.portal_capture().release(frame);
                 r?;
                 self.csc.as_ref().unwrap().src
             }
@@ -623,7 +853,7 @@ impl VideoSource for PortalSource {
                     let t1 = std::time::Instant::now();
                     // The CUDA map in convert() waits for the GL read of the buffer.
                     let idx = self.convert(t);
-                    self.capture.release(frame);
+                    self.portal_capture().release(frame);
                     let idx = idx?;
                     let t2 = std::time::Instant::now();
                     let out = self.encode(idx, capture_us)?;
@@ -632,9 +862,9 @@ impl VideoSource for PortalSource {
                 }
                 Err(e) => {
                     warn!("DMA-BUF import failed ({e}); falling back to shared memory");
-                    self.capture.release(frame);
+                    self.portal_capture().release(frame);
                     self.drop_dma_cache();
-                    self.capture.fall_back_to_shm();
+                    self.portal_capture().fall_back_to_shm();
                     self.force_key = true;
                     return Ok(None);
                 }
@@ -646,6 +876,55 @@ impl VideoSource for PortalSource {
         let out = self.encode(idx, capture_us)?;
         self.account(now.saturating_sub(capture_us), t0, t1, t2);
         Ok(Some(out))
+    }
+
+    fn next_frame_x11(&mut self, timeout: Duration) -> media::Result<Option<EncodedFrame>> {
+        let Grab::X11(g) = &mut self.grab else { unreachable!() };
+        if g.take_layout_change() {
+            self.refresh_x11_layout()?;
+            self.ensure_gl()?;
+        }
+        let Grab::X11(g) = &mut self.grab else { unreachable!() };
+        let Some(f) = g.next_frame(timeout).map_err(media::err)? else {
+            if self.force_key
+                && let Some(idx) = self.last_input
+            {
+                return self.encode(idx, clock::now_us()).map(Some);
+            }
+            return Ok(None);
+        };
+        let grabbed_us = clock::now_us();
+        if (f.width, f.height) != self.stream_size {
+            self.stream_size = (f.width, f.height);
+            let out = fit(f.width, f.height, self.opts.max_width, self.opts.max_height);
+            if out != self.out_size {
+                info!("screen is now {}x{}; encoding {}x{}", f.width, f.height, out.0, out.1);
+                self.resize_output(out)?;
+                self.ensure_gl()?;
+            }
+        }
+        let format = VideoFormat {
+            format: crate::pw::layout::VIDEO_FORMAT_BGRX,
+            width: f.width,
+            height: f.height,
+            modifier: None,
+        };
+        let t0 = std::time::Instant::now();
+        self.upload(f.ptr, f.stride, f.len, format)?;
+        let t1 = std::time::Instant::now();
+        let idx = self.convert(self.csc.as_ref().unwrap().src)?;
+        let t2 = std::time::Instant::now();
+        let out = self.encode(idx, f.capture_us)?;
+        // "compositor→us" is the X server copy here.
+        self.account(grabbed_us.saturating_sub(f.capture_us), t0, t1, t2);
+        Ok(Some(out))
+    }
+}
+
+impl VideoSource for ScreenSource {
+    fn next_frame(&mut self, timeout: Duration) -> media::Result<Option<EncodedFrame>> {
+        self.ensure_gl()?;
+        if self.is_x11() { self.next_frame_x11(timeout) } else { self.next_frame_portal(timeout) }
     }
 
     fn request_keyframe(&mut self) {
@@ -668,15 +947,20 @@ impl VideoSource for PortalSource {
     }
 
     fn cursor_mode(&self) -> CursorMode {
-        if self.session.cursor_mode == portal::cursor_mode::METADATA {
-            CursorMode::Metadata
-        } else {
-            CursorMode::Embedded
+        match &self.grab {
+            Grab::Portal { session, .. } if session.cursor_mode == portal::cursor_mode::METADATA => {
+                CursorMode::Metadata
+            }
+            Grab::Portal { .. } => CursorMode::Embedded,
+            Grab::X11(g) => g.cursor_mode,
         }
     }
 
     fn take_cursor(&mut self) -> Option<CursorUpdate> {
-        let c = self.capture.take_cursor()?;
+        let c = match &mut self.grab {
+            Grab::Portal { capture, .. } => capture.take_cursor()?,
+            Grab::X11(g) => return g.take_cursor(),
+        };
         let (sw, sh) = self.stream_size;
         Some(CursorUpdate {
             x: c.x as f32 / sw.max(1) as f32,
@@ -694,8 +978,7 @@ impl VideoSource for PortalSource {
     }
 
     fn displays(&self) -> Vec<sard_core::media::DisplayInfo> {
-        self.session
-            .streams
+        self.streams
             .iter()
             .zip(&self.names)
             .map(|(s, name)| sard_core::media::DisplayInfo {
@@ -710,12 +993,11 @@ impl VideoSource for PortalSource {
     }
 
     fn current_display(&self) -> Option<u32> {
-        Some(self.session.streams[self.current].node_id)
+        Some(self.streams[self.current].node_id)
     }
 
     fn select_display(&mut self, id: u32) -> media::Result<()> {
         let idx = self
-            .session
             .streams
             .iter()
             .position(|s| s.node_id == id)
@@ -728,9 +1010,9 @@ impl VideoSource for PortalSource {
         if let Err(e) = self.restore_mode(true, false) {
             warn!("switching displays anyway: {e}");
         }
-        let format = self.connect(idx)?;
+        let (w, h) = self.connect(idx)?;
         let out = self.out_size;
-        info!("switched to display {} ({}x{} → {}x{})", self.names[idx], format.width, format.height, out.0, out.1);
+        info!("switched to display {} ({w}x{h} → {}x{})", self.names[self.current], out.0, out.1);
         Ok(())
     }
 
@@ -740,16 +1022,16 @@ impl VideoSource for PortalSource {
                 return self.restore_mode(true, true);
             }
             // Nothing changed: report the current mode.
-            let stream = &self.session.streams[self.current];
+            let stream = &self.streams[self.current];
             let fallback = format!("{}×{}", stream.size.0, stream.size.1);
-            let mon = resolution::desktop().ok().and_then(|d| self.fit_monitor(d).ok());
+            let mon = self.desktop().ok().and_then(|d| self.fit_monitor(d).ok());
             return Ok(mon.map(|m| m.current_mode().mode.describe()).unwrap_or(fallback));
         };
         // A monitor left fitted by a failed restore must be put back first.
         if self.fitted.as_ref().is_some_and(|f| f.stream != self.current) {
             self.restore_mode(true, false)?;
         }
-        let desk = resolution::desktop()?;
+        let desk = self.desktop()?;
         let mon = self.fit_monitor(desk)?;
         // Choose relative to the mode the monitor had before Sard touched it,
         // so a new target (phone rotated) can also mean a larger mode.
@@ -799,7 +1081,8 @@ impl VideoSource for PortalSource {
 
     fn describe(&self) -> String {
         format!(
-            "screen {}x{} → {}x{} NVENC {} on {}",
+            "{} screen {}x{} → {}x{} NVENC {} on {}",
+            if self.is_x11() { "X11" } else { "portal" },
             self.stream_size.0,
             self.stream_size.1,
             self.out_size.0,
@@ -810,7 +1093,7 @@ impl VideoSource for PortalSource {
     }
 }
 
-impl Drop for PortalSource {
+impl Drop for ScreenSource {
     fn drop(&mut self) {
         // The session is over: the shared monitor gets its own mode back.
         let _ = self.restore_mode(false, false);
@@ -827,6 +1110,27 @@ impl InputSink for PortalSink {
         let r = match *ev {
             InputEvent::Key { code, down } => self.input.key(code, down),
             InputEvent::KeyRepeat { .. } => Ok(()), // apps repeat held keys themselves
+            InputEvent::Button { button, down } => match wire_button_to_evdev(button) {
+                Some(b) => self.input.button(b, down),
+                None => Ok(()),
+            },
+            InputEvent::MoveAbs { x, y } => self.input.move_abs(x, y),
+            InputEvent::MoveRel { dx, dy } => self.input.move_rel(dx, dy),
+            InputEvent::Scroll { dx, dy, discrete } => self.input.scroll(dx, dy, discrete),
+        };
+        r.map_err(media::err)
+    }
+}
+
+struct X11Sink {
+    input: x11::Input,
+}
+
+impl InputSink for X11Sink {
+    fn inject(&mut self, ev: &InputEvent) -> media::Result<()> {
+        let r = match *ev {
+            InputEvent::Key { code, down } => self.input.key(code, down),
+            InputEvent::KeyRepeat { .. } => Ok(()), // the X server autorepeats held keys
             InputEvent::Button { button, down } => match wire_button_to_evdev(button) {
                 Some(b) => self.input.button(b, down),
                 None => Ok(()),

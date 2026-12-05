@@ -36,6 +36,36 @@ pub enum CursorMode {
     Metadata,
 }
 
+/// How Linux hosts capture the screen and inject input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureBackend {
+    /// xdg-desktop-portal; on an X11 session, direct X11 if the portal
+    /// can't serve (none running, or its backend refuses).
+    #[default]
+    Auto,
+    /// xdg-desktop-portal ScreenCast/RemoteDesktop only.
+    Portal,
+    /// Direct X11 (MIT-SHM capture, XTest input), no portal.
+    X11,
+}
+
+impl CaptureBackend {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "portal" | "pipewire" => Some(Self::Portal),
+            "x11" | "xorg" | "x" => Some(Self::X11),
+            _ => None,
+        }
+    }
+
+    /// `SARD_CAPTURE=auto|portal|x11`, for hosts started without flags
+    /// (the tray app, autostart).
+    pub fn from_env() -> Option<Self> {
+        std::env::var("SARD_CAPTURE").ok().and_then(|v| Self::parse(&v))
+    }
+}
+
 /// What the host should capture and how to encode it.
 #[derive(Clone, Debug)]
 pub struct SourceOptions {
@@ -55,6 +85,8 @@ pub struct SourceOptions {
     pub preset: u8,
     /// Size for the test pattern (ignored for real capture).
     pub test_size: (u32, u32),
+    /// Capture mechanism (Linux; other platforms have one).
+    pub capture: CaptureBackend,
 }
 
 impl Default for SourceOptions {
@@ -71,6 +103,7 @@ impl Default for SourceOptions {
             test_pattern: false,
             preset: 1,
             test_size: (1920, 1080),
+            capture: CaptureBackend::Auto,
         }
     }
 }

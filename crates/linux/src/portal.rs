@@ -6,7 +6,7 @@
 //! later sessions start silently.
 
 use crate::dbus::{Connection, Value, dict};
-use sard_core::{debug, info, warn};
+use sard_core::{debug, info};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,12 +24,52 @@ pub mod cursor_mode {
     pub const METADATA: u32 = 4;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct StreamInfo {
     pub node_id: u32,
     pub position: (i32, i32),
     /// Logical size (input coordinates for NotifyPointerMotionAbsolute).
     pub size: (i32, i32),
+    /// Connector name, when the backend knows it (direct X11 capture).
+    pub output: Option<String>,
+}
+
+/// Why a portal session couldn't start.
+#[derive(Debug)]
+pub struct StartError {
+    pub msg: String,
+    pub kind: Refusal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// No usable portal, or its backend refused (e.g. GNOME's portal without
+    /// mutter/gnome-shell): another capture method may work.
+    Unavailable,
+    /// Someone on the host cancelled the share dialog.
+    Cancelled,
+    /// Nobody answered the share dialog.
+    Unanswered,
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for StartError {}
+
+impl From<String> for StartError {
+    fn from(msg: String) -> Self {
+        StartError { msg, kind: Refusal::Unavailable }
+    }
+}
+
+impl From<&str> for StartError {
+    fn from(msg: &str) -> Self {
+        msg.to_string().into()
+    }
 }
 
 pub struct Session {
@@ -59,7 +99,13 @@ fn get_property(conn: &Connection, iface: &str, prop: &str) -> Option<Value> {
 }
 
 /// Call a portal method that returns a Request handle and wait for its Response.
-fn request(conn: &Connection, iface: &str, method: &str, mut args: Vec<Value>, timeout: Duration) -> Result<Value> {
+fn request(
+    conn: &Connection,
+    iface: &str,
+    method: &str,
+    mut args: Vec<Value>,
+    timeout: Duration,
+) -> std::result::Result<Value, StartError> {
     let tok = token();
     let sender = conn.unique_name.trim_start_matches(':').replace('.', "_");
     let expected = format!("{PATH}/request/{sender}/{tok}");
@@ -77,7 +123,7 @@ fn request(conn: &Connection, iface: &str, method: &str, mut args: Vec<Value>, t
         Ok(r) => r,
         Err(e) => {
             conn.remove_match(&rule);
-            return Err(e);
+            return Err(e.into());
         }
     };
     let handle = reply.body.first().and_then(Value::as_str).unwrap_or(&expected).to_string();
@@ -86,18 +132,54 @@ fn request(conn: &Connection, iface: &str, method: &str, mut args: Vec<Value>, t
         Instant::now() + timeout,
     );
     conn.remove_match(&rule);
-    let sig = sig.map_err(|_| format!("{method}: no response from the portal (dialog not answered?)"))?;
+    let sig = sig.map_err(|_| StartError {
+        msg: format!("{method}: no response from the portal (dialog not answered?)"),
+        kind: Refusal::Unanswered,
+    })?;
     let code = sig.body.first().and_then(Value::as_u32).unwrap_or(2);
     match code {
         0 => Ok(sig.body.get(1).cloned().unwrap_or(Value::Array("{sv}".into(), vec![]))),
-        1 => Err(format!("{method}: request was cancelled on the host")),
-        _ => Err(format!("{method}: the portal refused the request")),
+        1 => Err(StartError { msg: format!("{method}: request was cancelled on the host"), kind: Refusal::Cancelled }),
+        _ => Err(format!("{method}: the portal refused the request").into()),
     }
+}
+
+/// What the portal offers here: (ScreenCast version, RemoteDesktop version,
+/// whether a ScreenCast session can be created). Creating a session shows no
+/// dialog; it is where portals without a capable backend fail.
+pub fn probe() -> Result<(u32, u32, std::result::Result<(), String>)> {
+    let conn = Connection::session()?;
+    let sc = get_property(&conn, SC, "version").and_then(|v| v.as_u32()).unwrap_or(0);
+    let rd = get_property(&conn, RD, "version").and_then(|v| v.as_u32()).unwrap_or(0);
+    if sc == 0 {
+        return Ok((0, rd, Err("no ScreenCast portal".into())));
+    }
+    let created = request(
+        &conn,
+        SC,
+        "CreateSession",
+        vec![dict(vec![("session_handle_token", Value::Str(token()))])],
+        Duration::from_secs(5),
+    );
+    let usable = match created {
+        Ok(v) => {
+            if let Some(path) = v.get("session_handle").and_then(Value::as_str) {
+                let _ = conn.call_noreply(DEST, path, "org.freedesktop.portal.Session", "Close", &[]);
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.msg),
+    };
+    Ok((sc, rd, usable))
 }
 
 impl Session {
     /// Start a session. Shows the portal dialog unless `restore_token` is accepted.
-    pub fn start(cursor: u32, restore_token: Option<&str>, want_input: bool) -> Result<Session> {
+    pub fn start(
+        cursor: u32,
+        restore_token: Option<&str>,
+        want_input: bool,
+    ) -> std::result::Result<Session, StartError> {
         let conn = Arc::new(Connection::session()?);
         let sc_version = get_property(&conn, SC, "version").and_then(|v| v.as_u32()).unwrap_or(0);
         if sc_version == 0 {
@@ -114,18 +196,30 @@ impl Session {
         };
         let rd_version =
             if want_input { get_property(&conn, RD, "version").and_then(|v| v.as_u32()).unwrap_or(0) } else { 0 };
-        let use_rd = rd_version > 0;
+        let mut use_rd = rd_version > 0;
         debug!("portal: ScreenCast v{sc_version}, RemoteDesktop v{rd_version}, cursor modes {modes:#x}");
 
         let quick = Duration::from_secs(30);
+        let create = |iface: &str| {
+            request(
+                &conn,
+                iface,
+                "CreateSession",
+                vec![dict(vec![("session_handle_token", Value::Str(token()))])],
+                quick,
+            )
+        };
+        let created = match create(if use_rd { RD } else { SC }) {
+            // The frontend can list RemoteDesktop with no backend behind it
+            // (GNOME's portal outside GNOME Shell): try screen sharing alone.
+            Err(e) if use_rd && e.kind == Refusal::Unavailable => {
+                debug!("portal: RemoteDesktop session refused ({e}); trying ScreenCast alone");
+                use_rd = false;
+                create(SC)?
+            }
+            r => r?,
+        };
         let iface = if use_rd { RD } else { SC };
-        let created = request(
-            &conn,
-            iface,
-            "CreateSession",
-            vec![dict(vec![("session_handle_token", Value::Str(token()))])],
-            quick,
-        )?;
         let path = created
             .get("session_handle")
             .and_then(Value::as_str)
@@ -189,6 +283,7 @@ impl Session {
                     node_id,
                     position: pair("position").unwrap_or((0, 0)),
                     size: pair("size").unwrap_or((0, 0)),
+                    output: None,
                 });
             }
         }
@@ -196,7 +291,7 @@ impl Session {
             return Err("portal returned no screen streams".into());
         }
         if want_input && !session.remote_input {
-            warn!("portal did not grant remote input; the client will be view-only");
+            debug!("portal did not grant remote input");
         }
         info!(
             "portal: streaming node {} ({}x{} logical), input {}",

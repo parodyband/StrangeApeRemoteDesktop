@@ -123,7 +123,10 @@ permissions. The Sard menu shows a shortcut to each one that's missing:
 
 **Linux:** the first time someone connects, your desktop asks which screens to
 share. Select **all** of them if you want to switch between screens. Sard remembers
-your answer; **Choose Screens to Share…** in the menu asks again.
+your answer; **Choose Screens to Share…** in the menu asks again. On X11 desktops that
+can't share the screen that way (GNOME Flashback, Xfce, i3, ...), Sard captures X11
+directly, with no dialog. For a computer nobody sits at, run `sard host --capture x11`
+(X11 only), or approve the dialog once and Sard remembers it.
 Copying pictures between computers needs `wl-clipboard` (`sudo apt install
 wl-clipboard`, `sudo dnf install wl-clipboard` or `sudo pacman -S wl-clipboard`); text
 works without it.

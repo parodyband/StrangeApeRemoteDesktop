@@ -169,5 +169,6 @@ pub fn capabilities() -> Vec<String> {
     {
         v.push(format!("note:    {n}"));
     }
+    v.extend(crate::capture::backend_summary());
     v
 }

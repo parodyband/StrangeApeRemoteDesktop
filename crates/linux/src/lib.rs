@@ -1,5 +1,6 @@
 //! Linux platform backends for sard: NVIDIA encode/decode, PipeWire capture
-//! through xdg-desktop-portal, input injection, EGL/OpenGL presentation.
+//! through xdg-desktop-portal (or direct X11), input injection, EGL/OpenGL
+//! presentation.
 
 #![cfg(target_os = "linux")]
 // FFI wrappers take raw GPU/window handles by design; callers are this app.
@@ -20,4 +21,5 @@ pub mod shell;
 pub mod sink;
 pub mod test_source;
 pub mod tray;
+pub mod x11;
 pub mod yuv;

@@ -39,13 +39,13 @@ does not include the display's scan-out.
 
 | | Linux (NVIDIA) | macOS (Apple Silicon) | Windows (new, untested) |
 |---|---|---|---|
-| Capture | xdg-desktop-portal + PipeWire, DMA-BUF | ScreenCaptureKit (IOSurface) | DXGI Desktop Duplication |
+| Capture | xdg-desktop-portal + PipeWire, DMA-BUF; X11 without a portal: MIT-SHM | ScreenCaptureKit (IOSurface) | DXGI Desktop Duplication |
 | Encode / decode | NVENC / NVDEC: AV1, HEVC, H.264 | VideoToolbox: HEVC, H.264 encode; AV1 (M3+), HEVC, H.264 decode | NVENC / NVDEC; AMD, Intel: Media Foundation hardware codecs |
 | Present | EGL + OpenGL via CUDA/GL interop | Metal (`CAMetalLayer`) | Direct3D 11 flip model |
-| Input | RemoteDesktop portal | CGEvent | SendInput |
+| Input | RemoteDesktop portal; X11: XTest | CGEvent | SendInput |
 | Audio | PipeWire | ScreenCaptureKit / CoreAudio | WASAPI (loopback) |
 | Clipboard | Text: Klipper (D-Bus) or wl-clipboard; images: wl-clipboard (`wl-paste --watch`) | NSPasteboard | Win32 clipboard (PNG and DIB) |
-| Cursor | PipeWire cursor metadata | NSCursor + CGEvent location | DXGI pointer shape |
+| Cursor | PipeWire cursor metadata; X11: XFixes | NSCursor + CGEvent location | DXGI pointer shape |
 | Tray | StatusNotifierItem + dbusmenu | NSStatusItem | Notification area icon |
 
 Codec choice: the host picks AV1, then HEVC, then H.264, among codecs both ends
@@ -126,6 +126,38 @@ processors put a picture of the selection next to its text.
   `wl-paste --watch` child signals changes, which needs the data-control protocol
   (KDE, wlroots desktops; not GNOME).
 
+### Linux capture backends
+
+`--capture` (or `SARD_CAPTURE` for the tray app) picks one; `sard info` shows
+which one a host would use and why.
+
+- **portal** (`crates/linux/src/portal.rs`, `pw/`): one RemoteDesktop +
+  ScreenCast session, PipeWire stream, DMA-BUF when the driver allows it. The
+  share dialog appears once; with `persist_mode = 2` the portal returns a restore
+  token, saved as `portal_restore_token` in the config dir, and later sessions
+  start without a dialog (portals with ScreenCast v4+ / RemoteDesktop v2+; GNOME
+  and KDE). `--reselect` forgets it. A portal that offers ScreenCast but no
+  working RemoteDesktop is used for the picture alone; on X11 the input then goes
+  through XTest.
+- **x11** (`crates/linux/src/x11.rs`): MIT-SHM `XShmGetImage` of the root window,
+  cropped to one RandR output's CRTC (mirrored `--same-as` outputs are listed
+  separately and show the same area). XDamage skips unchanged frames, XFixes
+  gives the cursor (metadata, or blended into the frame for `--cursor
+  embedded`), XTest injects input (X keycode = evdev code + 8). The image is a
+  CPU copy uploaded to the same GL colour-conversion pass as a shared-memory
+  PipeWire buffer. Fit-to-screen uses `xrandr`. No dialog, no portal: any X
+  client can do the same.
+- **auto** (default): the portal. On an X11 session (`XDG_SESSION_TYPE=x11`, or
+  `$DISPLAY` without `$WAYLAND_DISPLAY`), if no portal answers or its backend
+  refuses a session (GNOME's portal outside GNOME Shell, e.g. GNOME Flashback),
+  X11 is captured directly. Cancelling the dialog on the host is respected: no
+  fallback. Wayland sessions never fall back (Xwayland's root window is not the
+  desktop).
+
+On an unattended GNOME Shell host on Xorg, nobody can answer the first dialog:
+approve it once (in person or over any other remote access) and the restore
+token keeps later sessions silent, or run `sard host --capture x11`.
+
 ### Fit to the viewer's screen
 
 A viewer can ask the host to switch the streamed display to the mode closest to a
@@ -138,7 +170,7 @@ asks, switches displays or leaves.
 |---|---|---|
 | macOS | `CGConfigureDisplayWithDisplayMode`, `kCGConfigureForAppOnly` | yes (by macOS) |
 | Windows | `ChangeDisplaySettingsExW(CDS_FULLSCREEN)` (never saved) | not guaranteed |
-| Linux | KDE: `kscreen-doctor`; GNOME: Mutter `ApplyMonitorsConfig` (temporary); X11: `xrandr` | no: the log has the command to restore it |
+| Linux | KDE: `kscreen-doctor`; GNOME: Mutter `ApplyMonitorsConfig` (temporary); other X11 and the X11 capture backend: `xrandr` | no: the log has the command to restore it |
 
 ### Connect Anywhere
 
@@ -177,7 +209,9 @@ packaging/linux/install.sh            # Linux: install binary, icon and launcher
 scripts/package-windows.sh            # Windows: release zip
 ```
 
-Linux needs the NVIDIA driver (NVENC/NVDEC/CUDA), PipeWire and xdg-desktop-portal.
+Linux needs the NVIDIA driver (NVENC/NVDEC/CUDA), and PipeWire with xdg-desktop-portal
+(Wayland) or, on X11, either those or just the X libraries (libX11, libXext, libXfixes,
+libXrandr, libXtst; libXdamage optional).
 macOS needs the Xcode command line tools; a locally built Sard.app must be signed
 with a stable identity (`scripts/macos-app.sh` uses the first one in your keychain),
 or macOS forgets its permissions on every rebuild. Windows needs the MSVC build
@@ -236,6 +270,9 @@ Useful options: `--fps`, `--bitrate <Mbps>`, `--codec hevc|h264|av1`, `--yuv444`
 
 - `sard host --test-pattern 2560x1440` streams a synthetic pattern with two fake
   screens and needs no capture permission.
+- `sard selftest-capture 10 --decode --snapshot shot.png` opens the real capture on
+  this machine and encodes/decodes for 10 s (`--capture x11`, `--display N`,
+  `--cursor embedded`, `--input-test` to check pointer injection).
 - `sard connect <host> --headless --duration 10 --snapshot frame.png` runs without a
   window: it logs fps, latency, loss and cursor updates and saves a decoded frame.
   `--cycle-displays 2` switches screens every 2 s.

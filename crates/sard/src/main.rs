@@ -53,6 +53,8 @@ HOST OPTIONS:
   --preset <1-7>         Encoder preset (1 = fastest, default)
   --yuv444               Full chroma 4:4:4 (sharper text, needs client support)
   --cursor <mode>        metadata (client draws cursor, default) | embedded
+  --capture <how>        Linux: auto (default) | portal | x11 (direct X11, no share dialog)
+  --no-portal            Same as --capture x11
   --test-pattern [WxH]   Stream a synthetic pattern instead of the screen
   --no-audio             Don't stream audio
   --terminal             Allow paired devices to open terminals (`sard shell`, the iPhone app)
@@ -81,6 +83,7 @@ IN-SESSION HOTKEYS (Ctrl+Alt+Shift + key):
 
 ENVIRONMENT:
   SARD_LOG=debug         More logging
+  SARD_CAPTURE=x11       Linux host: default for --capture (e.g. for the tray app)
   SARD_CONFIG_DIR=<dir>  Override config directory
 ";
 
@@ -296,7 +299,8 @@ fn info() -> Result<()> {
 }
 
 /// Hidden diagnostic: open the real screen capture and encode for a while.
-/// `--codec`, `--display <n>`, `--fps`; `--decode` also decodes every frame
+/// `--codec`, `--display <n>`, `--fps`, `--cursor metadata|embedded`,
+/// `--capture auto|portal|x11`; `--decode` also decodes every frame
 /// with this machine's viewer decoder (`--snapshot <file.png>` saves one);
 /// `--input-test` moves the pointer and checks the cursor follows.
 fn selftest_capture(args: &Args) -> Result<()> {
@@ -311,9 +315,14 @@ fn selftest_capture(args: &Args) -> Result<()> {
         codec,
         fps: args.parse_value("fps")?.unwrap_or(60),
         bitrate_kbps: 30_000,
-        cursor: CursorMode::Metadata,
+        cursor: match args.value("cursor") {
+            Some("embedded") => CursorMode::Embedded,
+            Some("metadata") | None => CursorMode::Metadata,
+            Some(o) => return Err(format!("unknown --cursor {o}").into()),
+        },
         display: args.parse_value("display")?.unwrap_or(0),
         test_pattern: args.flag("test-pattern"),
+        capture: host::capture_backend(args)?,
         ..Default::default()
     };
     println!("sard {} on {}", env!("CARGO_PKG_VERSION"), platform::describe());
