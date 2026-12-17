@@ -21,5 +21,6 @@ pub mod shell;
 pub mod sink;
 pub mod test_source;
 pub mod tray;
+pub mod unattended;
 pub mod x11;
 pub mod yuv;

@@ -174,11 +174,13 @@ pub fn probe() -> Result<(u32, u32, std::result::Result<(), String>)> {
 }
 
 impl Session {
-    /// Start a session. Shows the portal dialog unless `restore_token` is accepted.
+    /// Start a session. Shows the portal dialog unless `restore_token` is
+    /// accepted; `answer_within` is how long to wait for that dialog.
     pub fn start(
         cursor: u32,
         restore_token: Option<&str>,
         want_input: bool,
+        answer_within: Duration,
     ) -> std::result::Result<Session, StartError> {
         let conn = Arc::new(Connection::session()?);
         let sc_version = get_property(&conn, SC, "version").and_then(|v| v.as_u32()).unwrap_or(0);
@@ -264,7 +266,7 @@ impl Session {
             iface,
             "Start",
             vec![Value::Path(path.clone()), Value::Str(String::new()), dict(vec![])],
-            Duration::from_secs(600),
+            answer_within,
         )?;
         session.restore_token = started.get("restore_token").and_then(Value::as_str).map(String::from);
         session.remote_input = use_rd && started.get("devices").and_then(Value::as_u32).unwrap_or(0) & 3 != 0;

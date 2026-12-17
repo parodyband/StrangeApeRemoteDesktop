@@ -15,6 +15,7 @@ use crate::nv::nvenc::{EncoderParams, NvEncoder};
 use crate::portal::{self, PortalInput, Refusal, Session, StartError, StreamInfo};
 use crate::pw::{self, Capture, FrameData, VideoFormat};
 use crate::resolution::{self, Desktop};
+use crate::unattended::{self, KeepAwake};
 use crate::x11;
 use sard_core::clock;
 use sard_core::config;
@@ -114,6 +115,8 @@ pub struct ScreenSource {
     timing: Timing,
     /// Monitor whose mode `fit_display` changed, to restore later.
     fitted: Option<Fitted>,
+    /// No screen blanking or locking while someone is connected.
+    _awake: Option<KeepAwake>,
 }
 
 /// A monitor switched to a smaller mode for a phone, and what to put back.
@@ -220,7 +223,7 @@ pub fn backend_summary() -> Vec<String> {
 
 /// Add what to do when nobody can answer the portal's dialog.
 fn unanswered_hint(e: StartError) -> String {
-    if e.kind != Refusal::Unanswered {
+    if e.kind != Refusal::Unanswered || e.msg.contains("screen is locked") {
         return e.msg;
     }
     if x11::is_x11_session() {
@@ -242,12 +245,24 @@ fn start_portal(opts: &SourceOptions) -> std::result::Result<Session, StartError
         CursorMode::Metadata => portal::cursor_mode::METADATA,
         CursorMode::Embedded => portal::cursor_mode::EMBEDDED,
     };
-    let session = match Session::start(cursor, token.as_deref(), true) {
+    // Nobody can answer a share dialog on a locked screen (it opens behind
+    // the lock screen), so don't wait minutes for one. KDE's pre-authorization
+    // needs no dialog at all.
+    let preauthorized = unattended::can_preauthorize() && unattended::preauthorized();
+    let locked = !preauthorized && unattended::screen_locked();
+    let answer_within = if locked { Duration::from_secs(10) } else { Duration::from_secs(600) };
+    if locked && token.is_none() {
+        return Err(locked_error());
+    }
+    let session = match Session::start(cursor, token.as_deref(), true, answer_within) {
         Ok(s) => s,
-        Err(e) if token.is_some() && e.kind != Refusal::Cancelled => {
+        Err(e) if e.kind == Refusal::Unanswered && locked => return Err(locked_error()),
+        // An unanswered dialog means the token was already refused and the
+        // dialog shown; asking again would only show it again.
+        Err(e) if token.is_some() && e.kind == Refusal::Unavailable => {
             warn!("portal session with saved token failed ({e}); asking again");
             let _ = std::fs::remove_file(dir.join(TOKEN_FILE));
-            Session::start(cursor, None, true)?
+            Session::start(cursor, None, true, answer_within)?
         }
         Err(e) => return Err(e),
     };
@@ -260,13 +275,29 @@ fn start_portal(opts: &SourceOptions) -> std::result::Result<Session, StartError
     Ok(session)
 }
 
+fn locked_error() -> StartError {
+    let fix = if unattended::can_preauthorize() {
+        "turn on \u{201c}Allow Connections While Locked\u{201d} in Sard's menu there, or unlock it"
+    } else {
+        "unlock it and approve the share dialog once; Sard remembers the approval"
+    };
+    StartError {
+        msg: format!("the host's screen is locked, so nobody can approve its screen-share dialog: {fix}"),
+        kind: Refusal::Unanswered,
+    }
+}
+
 fn open_portal(opts: &SourceOptions, session: Session) -> media::Result<(Box<dyn VideoSource>, Box<dyn InputSink>)> {
     let streams = session.streams.clone();
     // Initial monitor: the client's choice (1-based index), else the first.
     let current = (opts.display as usize).saturating_sub(1).min(streams.len() - 1);
     let active = Arc::new(std::sync::Mutex::new(streams[current].clone()));
     let input: Box<dyn InputSink> = if session.remote_input {
-        Box::new(PortalSink { input: session.input(Arc::clone(&active)) })
+        let input = session.input(Arc::clone(&active));
+        // A display the host turned off sends no frames until something
+        // wakes it; any input does (on KDE it's swallowed while waking).
+        let _ = input.move_rel(1.0, 0.0).and_then(|_| input.move_rel(-1.0, 0.0));
+        Box::new(PortalSink { input })
     } else if x11::is_x11_session() {
         // Portals that share the screen but can't inject input (no
         // RemoteDesktop backend): on X11, XTest can. Stream positions are
@@ -456,6 +487,7 @@ impl ScreenSource {
             frames: 0,
             timing: Timing::default(),
             fitted: None,
+            _awake: KeepAwake::start(),
         })
     }
 

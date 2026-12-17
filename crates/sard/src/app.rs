@@ -191,6 +191,8 @@ enum Action {
     ToggleTerminal,
     KickViewer,
     ChooseScreens,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    ToggleUnlockedAccess,
     ToggleLogin,
     CheckUpdates,
     InstallUpdate,
@@ -489,6 +491,11 @@ impl App {
         s.push(self.check("Allow Terminal Access", self.settings.terminal, Action::ToggleTerminal));
         if status.is_some() && cfg!(target_os = "linux") {
             s.push(self.item("Choose Screens to Share…", Action::ChooseScreens));
+        }
+        #[cfg(target_os = "linux")]
+        if self.settings.share && sard_linux::unattended::can_preauthorize() {
+            let on = sard_linux::unattended::preauthorized();
+            s.push(self.check("Allow Connections While Locked", on, Action::ToggleUnlockedAccess));
         }
         let login = self.check("Start at Login", platform::launch_at_login(), Action::ToggleLogin);
         s.push(login);
@@ -791,6 +798,22 @@ impl App {
                         let _ = proxy.send_event(AppEvent::AnywhereChanged);
                     }
                 });
+            }
+            Action::ToggleUnlockedAccess => {
+                #[cfg(target_os = "linux")]
+                {
+                    use sard_linux::unattended;
+                    let on = !unattended::preauthorized();
+                    match unattended::set_preauthorized(on) {
+                        Ok(()) if on => notify(
+                            "Sard",
+                            "Paired computers can now connect while this one is locked or nobody is at it, without a share dialog.",
+                        ),
+                        Ok(()) => notify("Sard", "Connecting will ask on this computer again (needs someone at it)."),
+                        Err(e) => notify("Sard", &format!("Could not change this setting: {e}")),
+                    }
+                }
+                self.refresh();
             }
             Action::ToggleLogin => {
                 let on = !platform::launch_at_login();
