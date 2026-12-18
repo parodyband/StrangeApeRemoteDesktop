@@ -332,6 +332,9 @@ pub enum Control {
     Shells {
         list: Vec<ShellInfo>,
     },
+    /// Host → client: the host is restarting to install an update and wants
+    /// the client to reconnect once it is back.
+    Restarting,
 }
 
 /// A shell kept by the host for one client.
@@ -388,6 +391,7 @@ mod tag {
     pub const SHELLS: u8 = 24;
     pub const SHELL_ACK: u8 = 25;
     pub const CLIPBOARD_IMAGE: u8 = 26;
+    pub const RESTARTING: u8 = 27;
 }
 
 impl Control {
@@ -553,6 +557,7 @@ impl Control {
                     b.put_u32(i.age_s);
                 }
             }
+            Control::Restarting => b.put_u8(tag::RESTARTING),
         }
         b
     }
@@ -637,6 +642,7 @@ impl Control {
             tag::SHELL_CLOSE => Control::ShellClose { id: r.u32()? },
             tag::SHELL_EXIT => Control::ShellExit { id: r.u32()?, message: r.str()? },
             tag::SHELL_LIST => Control::ShellList,
+            tag::RESTARTING => Control::Restarting,
             tag::SHELLS => {
                 let n = r.u8()? as usize;
                 let mut list = Vec::with_capacity(n);
@@ -847,6 +853,7 @@ mod tests {
             Control::ShellExit { id: 3, message: "exited with status 0".into() },
             Control::ShellList,
             Control::Shells { list: vec![ShellInfo { id: 3, name: "zsh".into(), attached: false, age_s: 600 }] },
+            Control::Restarting,
         ];
         for m in msgs {
             assert_eq!(Control::decode(&m.encode()).unwrap(), m);

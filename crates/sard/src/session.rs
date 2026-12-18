@@ -65,6 +65,9 @@ pub enum AppEvent {
     UpdateChecked { manual: bool, result: std::result::Result<Option<crate::update::UpdateInfo>, String> },
     /// The update dialog was answered: 0 install, 1 later, 2 skip (None: closed).
     UpdateChoice { version: String, choice: Option<usize> },
+    /// "Reconnect after the update?" was answered: 0 yes, 1 cancel the
+    /// install, 2 install without reconnecting (None: closed).
+    UpdateReconnect(Option<usize>),
     /// Downloading and installing an update finished.
     UpdateInstalled(std::result::Result<(), String>),
 }
@@ -121,6 +124,8 @@ pub struct Session {
     remote_cursor_visible: bool,
     /// The viewer saw the AWDL stall pattern (see [`SessionEvent::WifiStalls`]).
     pub wifi_stalls: bool,
+    /// The host said it is restarting for an update and wants us back.
+    pub host_restarting: bool,
 }
 
 fn pack(w: u32, h: u32) -> u64 {
@@ -253,6 +258,7 @@ impl Session {
             cursors: HashMap::new(),
             remote_cursor_visible: true,
             wifi_stalls: false,
+            host_restarting: false,
         })
     }
 
@@ -447,6 +453,10 @@ impl Session {
                 if self.stream.is_none() {
                     self.window.set_title(&format!("Sard — {} — {text}", self.label));
                 }
+            }
+            Control::Restarting => {
+                info!("host: restarting to install an update; will reconnect");
+                self.host_restarting = true;
             }
             other => sard_core::debug!("unhandled control {other:?}"),
         }

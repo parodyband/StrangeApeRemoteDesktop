@@ -305,6 +305,16 @@ impl HostService {
         Ok(())
     }
 
+    /// Before restarting for an update: end the viewer's session, asking it
+    /// to reconnect once this computer is back.
+    pub fn announce_restart(&self) {
+        if let Some(c) = self.state.current.lock().unwrap().take() {
+            c.send_control(&Control::Restarting);
+            std::thread::sleep(Duration::from_millis(150));
+            c.close();
+        }
+    }
+
     /// End the current viewer's session.
     pub fn disconnect_viewer(&self) {
         if let Some(c) = self.state.current.lock().unwrap().as_ref() {

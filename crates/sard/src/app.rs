@@ -168,6 +168,7 @@ pub fn run(args: &Args) -> Result<()> {
         update: None,
         update_busy: false,
         update_installing: false,
+        reconnect_after_update: false,
         offered: Vec::new(),
         // First check shortly after start, then twice a day.
         next_update_check: Instant::now() + Duration::from_secs(15),
@@ -229,6 +230,9 @@ struct App {
     update: Option<crate::update::UpdateInfo>,
     update_busy: bool,
     update_installing: bool,
+    /// Reconnect this app's sessions and the host's viewer after the update
+    /// restarts Sard.
+    reconnect_after_update: bool,
     /// Versions already offered in a dialog this run (background checks ask once).
     offered: Vec<String>,
     next_update_check: Instant,
@@ -303,6 +307,10 @@ impl App {
             self.start_host();
         }
         platform::set_dock_visible(false);
+        for target in take_reconnect_list() {
+            info!("reconnecting to {target} after the update");
+            self.connect_retrying(el, target, Duration::from_secs(60));
+        }
         self.refresh();
     }
 
@@ -881,6 +889,37 @@ impl App {
             );
             return;
         }
+        // Installing restarts Sard, which ends connections in both
+        // directions: offer to pick them up again afterwards.
+        let mut links = Vec::new();
+        if let Some(v) = self.host.as_ref().and_then(|h| h.status().viewer) {
+            links.push(format!("{v} is connected to this computer"));
+        }
+        for s in &self.sessions {
+            links.push(format!("this computer is connected to {}", s.label));
+        }
+        if links.is_empty() {
+            self.reconnect_after_update = false;
+            self.start_install();
+            return;
+        }
+        self.update_busy = true;
+        let msg = format!(
+            "Installing Sard {} restarts it, which ends the connection ({}).\n\nReconnect automatically when it's back?",
+            info.version,
+            links.join("; ")
+        );
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let choice =
+                platform::choose("Sard Update", &msg, &["Reconnect After Update", "Cancel", "Don't Reconnect"]);
+            let _ = proxy.send_event(AppEvent::UpdateReconnect(choice));
+        });
+        self.refresh();
+    }
+
+    fn start_install(&mut self) {
+        let Some(info) = self.update.clone() else { return };
         self.update_busy = true;
         self.update_installing = true;
         let proxy = self.proxy.clone();
@@ -916,15 +955,29 @@ impl App {
         });
     }
 
-    fn session_closed(&mut self, sid: u64, reason: &str) {
+    fn session_closed(&mut self, el: &ActiveEventLoop, sid: u64, reason: &str) {
         if let Some(i) = self.sessions.iter().position(|s| s.id == sid) {
             let s = self.sessions.remove(i);
             info!("session with {} closed: {reason}", s.label);
-            if reason.starts_with("Disconnected:") {
+            let dropped = reason.starts_with("Disconnected:");
+            if dropped && s.host_restarting {
+                // The host is installing an update and asked us back.
+                let target = s.target.clone();
+                drop(s); // its window goes before the reconnecting one opens
+                self.connect_retrying(el, target, Duration::from_secs(300));
+            } else if dropped {
                 notify("Sard", &format!("{}: {}", s.label, reason));
             }
         }
         self.refresh();
+    }
+
+    /// Connect, retrying quietly for up to `patience` (the host is restarting).
+    fn connect_retrying(&mut self, el: &ActiveEventLoop, target: String, patience: Duration) {
+        self.connect(el, target.clone());
+        if let Some(p) = self.connecting.iter_mut().find(|p| p.target == target) {
+            p.keep_trying(Instant::now() + patience);
+        }
     }
 }
 
@@ -1005,12 +1058,28 @@ impl ApplicationHandler<AppEvent> for App {
                 }
                 self.refresh();
             }
+            AppEvent::UpdateReconnect(choice) => {
+                self.update_busy = false;
+                match choice {
+                    Some(0) | Some(2) => {
+                        self.reconnect_after_update = choice == Some(0);
+                        self.start_install();
+                    }
+                    _ => self.refresh(),
+                }
+            }
             AppEvent::UpdateInstalled(r) => {
                 self.update_busy = false;
                 self.update_installing = false;
                 match r {
                     Ok(()) => {
                         info!("update installed; restarting");
+                        if self.reconnect_after_update {
+                            save_reconnect_list(self.sessions.iter().map(|s| s.target.as_str()));
+                            if let Some(h) = &self.host {
+                                h.announce_restart();
+                            }
+                        }
                         self.sessions.clear();
                         self.host = None;
                         self.tray = None;
@@ -1063,6 +1132,9 @@ impl ApplicationHandler<AppEvent> for App {
                             Err(e) => notify("Sard", &format!("Cannot open a window for {label}: {e}")),
                         }
                     }
+                    Err(e) if self.connecting[i].should_retry() => {
+                        sard_core::debug!("could not reconnect to {label} yet: {e}");
+                    }
                     Err(e) => {
                         info!("could not connect to {label}: {e}");
                         self.connecting[i].fail(&e);
@@ -1078,7 +1150,7 @@ impl ApplicationHandler<AppEvent> for App {
                 );
                 let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) else { return };
                 match s.on_event(el, ev) {
-                    Outcome::Closed(r) => self.session_closed(sid, &r),
+                    Outcome::Closed(r) => self.session_closed(el, sid, &r),
                     Outcome::Continue if menu_change => self.refresh(),
                     Outcome::Continue => {}
                 }
@@ -1086,7 +1158,7 @@ impl ApplicationHandler<AppEvent> for App {
         }
     }
 
-    fn window_event(&mut self, _el: &ActiveEventLoop, wid: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, el: &ActiveEventLoop, wid: WindowId, event: WindowEvent) {
         if let Some(i) = self.connecting.iter().position(|p| p.window_id() == wid) {
             match self.connecting[i].window_event(&event) {
                 Reply::Nothing => {}
@@ -1102,7 +1174,7 @@ impl ApplicationHandler<AppEvent> for App {
         let Some(s) = self.sessions.iter_mut().find(|s| s.window_id() == wid) else { return };
         if let Outcome::Closed(r) = s.window_event(event) {
             let sid = s.id;
-            self.session_closed(sid, &r);
+            self.session_closed(el, sid, &r);
         }
     }
 
@@ -1134,10 +1206,45 @@ impl ApplicationHandler<AppEvent> for App {
                 self.refresh();
             }
         }
+        let now = Instant::now();
+        let due: Vec<usize> =
+            (0..self.connecting.len()).filter(|&i| self.connecting[i].retry_at.is_some_and(|t| now >= t)).collect();
+        for i in due {
+            self.dial(i);
+        }
         let mut wake = self.next_refresh.map_or(self.next_update_check, |t| t.min(self.next_update_check));
-        for t in [self.next_permission_check, self.next_share_retry].into_iter().flatten() {
+        let retries = self.connecting.iter().filter_map(|p| p.retry_at);
+        for t in [self.next_permission_check, self.next_share_retry].into_iter().flatten().chain(retries) {
             wake = wake.min(t);
         }
         el.set_control_flow(ControlFlow::WaitUntil(wake));
     }
+}
+
+const RECONNECT_FILE: &str = "reconnect-after-update.txt";
+
+/// Remember which hosts to reconnect to once the updated Sard starts.
+fn save_reconnect_list<'a>(targets: impl Iterator<Item = &'a str>) {
+    let list: Vec<&str> = targets.collect();
+    if list.is_empty() {
+        return;
+    }
+    if let Err(e) = std::fs::write(config::config_dir().join(RECONNECT_FILE), list.join("\n")) {
+        warn!("could not save the hosts to reconnect to: {e}");
+    }
+}
+
+/// The hosts saved by [`save_reconnect_list`], once (a list older than ten
+/// minutes is from an update that didn't restart, and is dropped).
+fn take_reconnect_list() -> Vec<String> {
+    let path = config::config_dir().join(RECONNECT_FILE);
+    let fresh = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < Duration::from_secs(600)));
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    if !fresh {
+        return Vec::new();
+    }
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
 }

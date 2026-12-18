@@ -36,6 +36,8 @@ struct State {
     since: Instant,
     /// Changed since last painted.
     dirty: bool,
+    /// Waiting for the host to come back (it restarted, or this app did).
+    reconnecting: bool,
 }
 
 pub struct Pending {
@@ -48,13 +50,25 @@ pub struct Pending {
     stop: Arc<AtomicBool>,
     painter: Option<JoinHandle<Box<dyn VideoSink>>>,
     failed: bool,
+    /// Keep dialing quietly until then instead of showing a failure.
+    keep_trying_until: Option<Instant>,
+    /// When to dial again after a failed attempt (see `keep_trying_until`).
+    pub retry_at: Option<Instant>,
 }
 
 fn lock(m: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn connecting(label: &str, stage: Stage) -> Screen {
+fn connecting(label: &str, stage: Stage, reconnecting: bool) -> Screen {
+    if reconnecting {
+        return Screen {
+            title: format!("Reconnecting to {label}"),
+            detail: "Waiting for Sard to restart there…".into(),
+            hint: "Close this window to cancel".into(),
+            busy: true,
+        };
+    }
     let detail = match stage {
         Stage::Local => "Looking for it on this network…",
         Stage::Internet => "Trying its home network and internet addresses…",
@@ -75,18 +89,52 @@ impl Pending {
         window.set_title(&format!("Sard — Connecting to {label}…"));
         let size = window.inner_size();
         let state = Arc::new(Mutex::new(State {
-            screen: connecting(&label, Stage::Local),
+            screen: connecting(&label, Stage::Local, false),
             size: (size.width, size.height),
             scale: window.scale_factor() as f32,
             since: Instant::now(),
             dirty: true,
+            reconnecting: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let painter = {
             let (state, stop) = (Arc::clone(&state), Arc::clone(&stop));
             std::thread::Builder::new().name("sard-connecting".into()).spawn(move || paint(sink, state, stop))?
         };
-        Ok(Pending { id, label, target, window, state, stop, painter: Some(painter), failed: false })
+        Ok(Pending {
+            id,
+            label,
+            target,
+            window,
+            state,
+            stop,
+            painter: Some(painter),
+            failed: false,
+            keep_trying_until: None,
+            retry_at: None,
+        })
+    }
+
+    /// Reconnect mode: failed attempts are retried quietly until `until`.
+    pub fn keep_trying(&mut self, until: Instant) {
+        self.keep_trying_until = Some(until);
+        self.window.set_title(&format!("Sard — Reconnecting to {}…", self.label));
+        let mut st = lock(&self.state);
+        st.reconnecting = true;
+        st.screen = connecting(&self.label, Stage::Local, true);
+        st.dirty = true;
+    }
+
+    /// An attempt failed: whether to try again shortly (and when) rather
+    /// than showing the error.
+    pub fn should_retry(&mut self) -> bool {
+        let now = Instant::now();
+        if self.keep_trying_until.is_some_and(|t| now < t) {
+            self.retry_at = Some(now + Duration::from_secs(2));
+            true
+        } else {
+            false
+        }
     }
 
     pub fn window_id(&self) -> WindowId {
@@ -109,7 +157,7 @@ impl Pending {
             if st.screen.busy {
                 info!("connecting to {label}: {stage:?}");
                 // The bar keeps its rhythm; only the text changes.
-                st.screen = connecting(&label, stage);
+                st.screen = connecting(&label, stage, st.reconnecting);
                 st.dirty = true;
             }
         })
@@ -118,6 +166,8 @@ impl Pending {
     /// The attempt failed: say why, and offer to try again.
     pub fn fail(&mut self, error: &str) {
         self.failed = true;
+        self.keep_trying_until = None;
+        self.retry_at = None;
         self.window.set_title(&format!("Sard — Couldn't connect to {}", self.label));
         let mut st = lock(&self.state);
         st.screen = Screen {
@@ -135,8 +185,9 @@ impl Pending {
     pub fn retry(&mut self) {
         self.failed = false;
         self.window.set_title(&format!("Sard — Connecting to {}…", self.label));
+        self.retry_at = None;
         let mut st = lock(&self.state);
-        st.screen = connecting(&self.label, Stage::Local);
+        st.screen = connecting(&self.label, Stage::Local, st.reconnecting);
         st.since = Instant::now();
         st.dirty = true;
     }
